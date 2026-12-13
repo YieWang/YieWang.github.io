@@ -3,6 +3,7 @@ type ImageJob = {
   image: HTMLImageElement;
   elements: Set<HTMLImageElement>;
   loading?: Promise<boolean>;
+  decoding?: Promise<boolean>;
 };
 
 const jobs = new Map<string, ImageJob>();
@@ -22,12 +23,22 @@ function getJob(source: HTMLImageElement | string) {
   return job;
 }
 
+function downloaded(image: HTMLImageElement) {
+  if (image.complete) return Promise.resolve(image.naturalWidth > 0);
+  return new Promise<boolean>(resolve => {
+    image.addEventListener('load', () => resolve(true), { once: true });
+    image.addEventListener('error', () => resolve(false), { once: true });
+  });
+}
+
+// Download in the background without decoding: decoding the whole album at once peaked at about
+// 2 GB in the iOS simulator, more than an iPhone may allow a single page.
 function load(job: ImageJob) {
   if (!job.loading) {
     if (job.image.fetchPriority !== 'high') job.image.fetchPriority = 'low';
     job.image.loading = 'eager';
     if (!job.image.getAttribute('src')) job.image.src = job.url;
-    job.loading = job.image.decode().then(() => true, () => false).then(loaded => {
+    job.loading = downloaded(job.image).then(loaded => {
       for (const image of job.elements) image.loading = 'eager';
       return loaded;
     });
@@ -35,11 +46,18 @@ function load(job: ImageJob) {
   return job.loading;
 }
 
+// Only visible or selected images are decoded ahead of painting.
+function decode(job: ImageJob) {
+  void load(job);
+  job.decoding ??= job.image.decode().then(() => true, () => false);
+  return job.decoding;
+}
+
 export function prioritizeImage(source: HTMLImageElement | string) {
   const job = getJob(source);
   job.image.fetchPriority = 'high';
   if (typeof source !== 'string') source.fetchPriority = 'high';
-  return load(job);
+  return decode(job);
 }
 
 let observing = false;
@@ -67,7 +85,7 @@ export function preloadImages(sources: (HTMLImageElement | string)[]) {
 async function startBackground() {
   // Native lazy images do not delay window.load, so also wait for the visible images.
   if (observing) await firstVisibilityCheck;
-  await Promise.all([...jobs.values()].filter(job => job.image.fetchPriority === 'high').map(load));
+  await Promise.all([...jobs.values()].filter(job => job.image.fetchPriority === 'high').map(decode));
   ready = true;
   // Release every remaining image; the browser schedules bandwidth by fetch priority.
   for (const job of jobs.values()) void load(job);

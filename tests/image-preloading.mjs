@@ -6,16 +6,40 @@ import ts from 'typescript';
 
 const pending = new Map();
 const started = [];
+const decoded = [];
 let onLoad, onVisible;
 class Image {
-  src = '';
-  loading = 'lazy';
+  #src = '';
+  #loading = 'lazy';
+  #listeners = { load: [], error: [] };
+  complete = false;
+  naturalWidth = 0;
   fetchPriority = 'auto';
-  getAttribute() { return this.src; }
-  closest() { return null; }
-  decode() {
+  get src() { return this.#src; }
+  set src(value) { this.#src = value; this.#start(); }
+  get loading() { return this.#loading; }
+  set loading(value) { this.#loading = value; this.#start(); }
+  // A lazy image downloads once it has a source and becomes eager.
+  #start() {
+    if (!this.#src || this.#loading !== 'eager' || started.includes(this)) return;
     started.push(this);
-    return new Promise((resolve, reject) => pending.set(this.src, { resolve, reject }));
+    pending.set(this.#src, this);
+  }
+  settle(failed) {
+    this.complete = true;
+    this.naturalWidth = failed ? 0 : 10;
+    for (const listener of this.#listeners[failed ? 'error' : 'load']) listener();
+  }
+  getAttribute() { return this.#src; }
+  closest() { return null; }
+  addEventListener(type, listener) { this.#listeners[type].push(listener); }
+  async decode() {
+    decoded.push(this.#src);
+    if (!this.complete) await new Promise(resolve => {
+      this.#listeners.load.push(resolve);
+      this.#listeners.error.push(resolve);
+    });
+    if (!this.naturalWidth) throw Error('broken image');
   }
 }
 const context = vm.createContext({
@@ -35,10 +59,9 @@ vm.runInContext(ts.transpile(readFileSync(new URL('../src/lib/preload-images.ts'
 const { preloadImages, prioritizeImage } = context.exports;
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const finish = async (url, failed = false) => {
-  const job = pending.get(url);
+  const image = pending.get(url);
   pending.delete(url);
-  if (failed) job.reject(Error('broken image'));
-  else job.resolve();
+  image.settle(failed);
   await flush();
 };
 const hero = new Image();
@@ -59,6 +82,7 @@ assert.equal(started.length, 1, 'window.load must still wait for the visible ima
 await finish('hero');
 assert.equal(pending.size, 11, 'Release every remaining image after the first screen is ready');
 assert.ok(started.slice(1).every(image => image.fetchPriority === 'low'));
+assert.deepEqual(decoded, ['hero'], 'Background images download without being decoded');
 
 onVisible([{ target: last, isIntersecting: true }]);
 assert.equal(last.fetchPriority, 'high');
@@ -72,6 +96,10 @@ void prioritizeImage('background-1');
 assert.equal(started.length, beforePromotion, 'Promoting an active URL reuses its request');
 assert.equal(started.find(image => image.src === 'background-1').fetchPriority, 'high');
 await finish('background-1');
+assert.deepEqual(decoded, ['hero', 'last', 'background-1'], 'Visible and selected images are decoded');
+assert.equal(await prioritizeImage('background-0'), false, 'A broken image is reported to the caller');
+assert.equal(await prioritizeImage('background-1'), true);
+assert.equal(decoded.filter(url => url === 'background-1').length, 1, 'An image is decoded once');
 void prioritizeImage('selected');
 assert.equal(started.at(-1).src, 'selected', 'A selected photo starts immediately');
 assert.equal(started.at(-1).fetchPriority, 'high');
@@ -79,7 +107,8 @@ await finish('selected');
 while (pending.size) {
   await finish(pending.keys().next().value);
 }
+assert.equal(decoded.length, 5, 'Finishing the background downloads decodes nothing more');
 assert.equal(new Set(started.map(image => image.src)).size, 13);
 assert.equal(started.length, 13, 'Repeated URLs are downloaded once');
 assert.equal(last.loading, 'eager');
-console.log('Image loading: first screen first, unrestricted background loading, priority, deduplication and failures passed');
+console.log('Image loading: first screen first, unrestricted background loading, priority, deduplication, on-demand decoding and failures passed');
